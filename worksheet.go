@@ -37,7 +37,14 @@ func (w *WorkSheet) parse(buf io.ReadSeeker) {
 	var bof_pre *bof
 	for {
 		if err := binary.Read(buf, binary.LittleEndian, b); err == nil {
-			bof_pre = w.parseBof(buf, b, bof_pre)
+			var ok bool
+			if bof_pre, ok = w.parseBof(buf, b, bof_pre); !ok {
+				// A skip inside the record stream could not be made. The
+				// failed seek leaves the offset where it was, so every record
+				// after this point would be read from bytes the file did not
+				// describe. End the sheet with what was parsed before it.
+				break
+			}
 			if b.Id == 0xa {
 				break
 			}
@@ -49,7 +56,9 @@ func (w *WorkSheet) parse(buf io.ReadSeeker) {
 	w.parsed = true
 }
 
-func (w *WorkSheet) parseBof(buf io.ReadSeeker, b *bof, pre *bof) *bof {
+// parseBof parses one record. It reports false when a skip within the record
+// stream failed, which leaves the stream unaligned with the record boundaries.
+func (w *WorkSheet) parseBof(buf io.ReadSeeker, b *bof, pre *bof) (*bof, bool) {
 	var col interface{}
 	switch b.Id {
 	// case 0x0E5: //MERGEDCELLS
@@ -106,7 +115,9 @@ func (w *WorkSheet) parseBof(buf io.ReadSeeker, b *bof, pre *bof) *bof {
 	case 0x1b8: //HYPERLINK
 		var hy HyperLink
 		binary.Read(buf, binary.LittleEndian, &hy.CellRange)
-		buf.Seek(20, 1)
+		if _, err := buf.Seek(20, 1); err != nil {
+			return b, false
+		}
 		var flag uint32
 		binary.Read(buf, binary.LittleEndian, &flag)
 		var count uint32
@@ -133,11 +144,15 @@ func (w *WorkSheet) parseBof(buf io.ReadSeeker, b *bof, pre *bof) *bof {
 				bts := make([]byte, count)
 				binary.Read(buf, binary.LittleEndian, &bts)
 				hy.ShortedFilePath = string(bts)
-				buf.Seek(24, 1)
+				if _, err := buf.Seek(24, 1); err != nil {
+					return b, false
+				}
 				binary.Read(buf, binary.LittleEndian, &count)
 				if count > 0 {
 					binary.Read(buf, binary.LittleEndian, &count)
-					buf.Seek(2, 1)
+					if _, err := buf.Seek(2, 1); err != nil {
+						return b, false
+					}
 					hy.ExtendedFilePath = b.utf16String(buf, count/2+1)
 				}
 			}
@@ -152,16 +167,20 @@ func (w *WorkSheet) parseBof(buf io.ReadSeeker, b *bof, pre *bof) *bof {
 
 		w.addRange(&hy.CellRange, &hy)
 	case 0x809:
-		buf.Seek(int64(b.Size), 1)
+		if _, err := buf.Seek(int64(b.Size), 1); err != nil {
+			return b, false
+		}
 	case 0xa:
 	default:
 		// log.Printf("Unknow %X,%d\n", b.Id, b.Size)
-		buf.Seek(int64(b.Size), 1)
+		if _, err := buf.Seek(int64(b.Size), 1); err != nil {
+			return b, false
+		}
 	}
 	if col != nil {
 		w.add(col)
 	}
-	return b
+	return b, true
 }
 
 func (w *WorkSheet) add(content interface{}) {
