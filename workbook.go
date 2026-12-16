@@ -17,14 +17,12 @@ type WorkBook struct {
 	Fonts    []Font
 	Formats  map[uint16]*Format
 	//All the sheets from the workbook
-	sheets         []*WorkSheet
-	Author         string
-	rs             io.ReadSeeker
-	sst            []string
-	continue_utf16 uint16
-	continue_rich  uint16
-	continue_apsb  uint32
-	dateMode       uint16
+	sheets     []*WorkSheet
+	Author     string
+	rs         io.ReadSeeker
+	sst        []string
+	sstRecords [][]byte
+	dateMode   uint16
 }
 
 //read workbook from the compound file's workbook stream
@@ -42,14 +40,14 @@ func (w *WorkBook) Parse(buf io.ReadSeeker) {
 	b := new(bof)
 	bof_pre := new(bof)
 	// buf := bytes.NewReader(bts)
-	offset := 0
 	for {
 		if err := binary.Read(buf, binary.LittleEndian, b); err == nil {
-			bof_pre, b, offset = w.parseBof(buf, b, bof_pre, offset)
+			bof_pre, b = w.parseBof(buf, b, bof_pre)
 		} else {
 			break
 		}
 	}
+	w.decodeSST()
 }
 
 func (w *WorkBook) addXf(xf st_xf_data) {
@@ -68,7 +66,7 @@ func (w *WorkBook) addFormat(format *Format) {
 	w.Formats[format.Head.Index] = format
 }
 
-func (wb *WorkBook) parseBof(buf io.ReadSeeker, b *bof, pre *bof, offset_pre int) (after *bof, after_using *bof, offset int) {
+func (wb *WorkBook) parseBof(buf io.ReadSeeker, b *bof, pre *bof) (after *bof, after_using *bof) {
 	after = b
 	after_using = pre
 	var bts = make([]byte, b.Size)
@@ -86,46 +84,12 @@ func (wb *WorkBook) parseBof(buf io.ReadSeeker, b *bof, pre *bof, offset_pre int
 		binary.Read(buf_item, binary.LittleEndian, &wb.Codepage)
 	case 0x3c: // CONTINUE
 		if pre.Id == 0xfc {
-			var size uint16
-			var err error
-			if wb.continue_utf16 >= 1 {
-				size = wb.continue_utf16
-				wb.continue_utf16 = 0
-			} else {
-				err = binary.Read(buf_item, binary.LittleEndian, &size)
-			}
-			for err == nil && offset_pre < len(wb.sst) {
-				var str string
-				if size > 0 {
-					str, err = wb.get_string(buf_item, size)
-					wb.sst[offset_pre] = wb.sst[offset_pre] + str
-				}
-
-				offset_pre++
-				err = binary.Read(buf_item, binary.LittleEndian, &size)
-			}
+			wb.sstRecords = append(wb.sstRecords, bts)
 		}
-		offset = offset_pre
 		after = pre
 		after_using = b
 	case 0xfc: // SST
-		info := new(SstInfo)
-		binary.Read(buf_item, binary.LittleEndian, info)
-		wb.sst = make([]string, info.Count)
-		var size uint16
-		var i = 0
-		for ; i < int(info.Count); i++ {
-			if err := binary.Read(buf_item, binary.LittleEndian, &size); err == nil {
-				var str string
-				str, err = wb.get_string(buf_item, size)
-				wb.sst[i] = wb.sst[i] + str
-
-				if err == io.EOF {
-					break
-				}
-			}
-		}
-		offset = i
+		wb.sstRecords = [][]byte{bts}
 	case 0x85: // bOUNDSHEET
 		var bs = new(boundsheet)
 		binary.Read(buf_item, binary.LittleEndian, bs)
@@ -166,19 +130,13 @@ func (w *WorkBook) get_string(buf io.ReadSeeker, size uint16) (res string, err e
 		var phonetic_size = uint32(0)
 		var flag byte
 		err = binary.Read(buf, binary.LittleEndian, &flag)
-		if flag&0x8 != 0 {
+		if flag&sstFlagRichText != 0 {
 			err = binary.Read(buf, binary.LittleEndian, &richtext_num)
-		} else if w.continue_rich > 0 {
-			richtext_num = w.continue_rich
-			w.continue_rich = 0
 		}
-		if flag&0x4 != 0 {
+		if flag&sstFlagPhonetic != 0 {
 			err = binary.Read(buf, binary.LittleEndian, &phonetic_size)
-		} else if w.continue_apsb > 0 {
-			phonetic_size = w.continue_apsb
-			w.continue_apsb = 0
 		}
-		if flag&0x1 != 0 {
+		if flag&sstFlagUTF16 != 0 {
 			var bts = make([]uint16, size)
 			var i = uint16(0)
 			for ; i < size && err == nil; i++ {
@@ -186,15 +144,11 @@ func (w *WorkBook) get_string(buf io.ReadSeeker, size uint16) (res string, err e
 			}
 			runes := utf16.Decode(bts[:i])
 			res = string(runes)
-			if i < size {
-				w.continue_utf16 = size - i + 1
-			}
 		} else {
 			var bts = make([]byte, size)
 			var n int
 			n, err = buf.Read(bts)
 			if uint16(n) < size {
-				w.continue_utf16 = size - uint16(n)
 				err = io.EOF
 			}
 
@@ -215,19 +169,11 @@ func (w *WorkBook) get_string(buf io.ReadSeeker, size uint16) (res string, err e
 			}
 			bts = make([]byte, seek_size)
 			err = binary.Read(buf, binary.LittleEndian, bts)
-			if err == io.EOF {
-				w.continue_rich = richtext_num
-			}
-
-			// err = binary.Read(buf, binary.LittleEndian, bts)
 		}
 		if phonetic_size > 0 {
 			var bts []byte
 			bts = make([]byte, phonetic_size)
 			err = binary.Read(buf, binary.LittleEndian, bts)
-			if err == io.EOF {
-				w.continue_apsb = phonetic_size
-			}
 		}
 	}
 	return
