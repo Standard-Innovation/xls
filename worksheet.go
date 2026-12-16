@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"strings"
 	"unicode/utf16"
 )
 
@@ -137,6 +138,9 @@ func (w *WorkSheet) parseBof(buf io.ReadSeeker, b *bof, pre *bof) (*bof, bool) {
 				hy.IsUrl = true
 				binary.Read(buf, binary.LittleEndian, &count)
 				hy.Url = b.utf16String(buf, count/2)
+				if end := strings.IndexByte(hy.Url, 0); end >= 0 {
+					hy.Url = hy.Url[:end]
+				}
 			} else if guid[0] == 0x303000000000000 && guid[1] == 0xC000000000000046 { //URL{
 				var upCount uint16
 				binary.Read(buf, binary.LittleEndian, &upCount)
