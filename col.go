@@ -211,6 +211,9 @@ type LabelsstCol struct {
 }
 
 func (c *LabelsstCol) String(wb *WorkBook) []string {
+	if int(c.Sst) >= len(wb.sst) {
+		return []string{""}
+	}
 	return []string{wb.sst[int(c.Sst)]}
 }
 
